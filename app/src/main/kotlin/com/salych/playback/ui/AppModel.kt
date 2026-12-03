@@ -139,6 +139,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     }
 
     @Volatile private var usbOpening = false
+    private var lastUsbRetry = 0L
 
     private fun openUsbDirect(u: android.hardware.usb.UsbDevice, fallback: com.salych.playback.audio.OutDevice) {
         usbOpening = true
@@ -511,7 +512,16 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 if (kotlin.math.abs(t - linkTempo) > 0.01) linkTempo = t
             }
             if (status != engine.status) status = engine.status
-            if (engine.usbFailed && !usbOpening) { UsbAudio.close(); openedKey = null; openOutput(force = true) }
+            val now = System.currentTimeMillis()
+            if (engine.usbFailed && !usbOpening && now - lastUsbRetry > 3000) {
+                // Поток USB упал (карту отключили или она перестала принимать звук) — переоткрываем не в главном потоке.
+                lastUsbRetry = now
+                usbOpening = true
+                viewModelScope.launch(Dispatchers.Default) {
+                    engine.close()
+                    withContext(Dispatchers.Main) { usbOpening = false; openedKey = null; openOutput(force = true) }
+                }
+            }
             delay(40)
         }
     }

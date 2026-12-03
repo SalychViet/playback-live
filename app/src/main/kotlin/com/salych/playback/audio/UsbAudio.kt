@@ -104,21 +104,34 @@ object UsbAudio {
             // Отбираем интерфейс у драйвера Android (force = true): ALSA-карта на время пропадёт.
             if (!conn.claimInterface(fmt.iface, true)) throw IllegalStateException("Не удалось захватить интерфейс карты")
             claimed = fmt.iface
-            if (!conn.setInterface(fmt.iface)) throw IllegalStateException("Карта не включила режим вывода")
             (0 until d.interfaceCount).map { d.getInterface(it) }
                 .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_AUDIO && it.interfaceSubclass == 1 }
                 ?.let { if (conn.claimInterface(it, true)) controlClaimed = it }
             unmute(conn, raw)
+            val alt0 = (0 until d.interfaceCount).map { d.getInterface(it) }
+                .firstOrNull { it.id == fmt.iface.id && it.alternateSetting == 0 }
             val r = if (fmt.rates.isEmpty() || rate in fmt.rates) rate else fmt.rates.max()
-            setRate(conn, fmt, r)
             connection = conn
-            if (!nativeStart(conn.fileDescriptor, fmt.endpoint, fmt.channels, fmt.subslot, r, fmt.maxPacket, fmt.intervalUs, ringFrames)) {
-                throw IllegalStateException("Поток USB уже запущен")
+            // До 3 попыток: выключить и снова включить режим вывода, если карта не принимает пакеты.
+            var ok = false
+            for (attempt in 0 until 3) {
+                alt0?.let { conn.setInterface(it) }
+                if (attempt > 0) Thread.sleep(150)
+                if (!conn.setInterface(fmt.iface)) continue
+                setRate(conn, fmt, r)
+                if (!nativeStart(conn.fileDescriptor, fmt.endpoint, fmt.channels, fmt.subslot, r, fmt.maxPacket, fmt.intervalUs, ringFrames)) {
+                    throw IllegalStateException("Поток USB уже запущен")
+                }
+                Thread.sleep(120)
+                if (nativeStats()[2] == 1) { ok = true; break }
+                nativeStop()
             }
+            if (!ok) throw IllegalStateException("Карта не принимает звук — переподключите её")
             active = fmt
             activeRate = r
             return fmt
         } catch (e: Exception) {
+            nativeStop()
             controlClaimed?.let { conn.releaseInterface(it) }
             controlClaimed = null
             claimed?.let { conn.releaseInterface(it) }
@@ -144,7 +157,7 @@ object UsbAudio {
     /** Блокирующая запись; false — поток остановлен или карта отключена. */
     fun write(data: FloatArray, frames: Int): Boolean = nativeWrite(data, frames) >= 0
 
-    /** [недоборы, ошибки, работает(1/0)] */
+    /** [недоборы, ошибки, работает(1/0), мс отправлено] */
     fun stats(): IntArray = nativeStats()
 
     @Volatile var mixerLog = ""

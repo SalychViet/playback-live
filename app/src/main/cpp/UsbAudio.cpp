@@ -6,6 +6,7 @@
 #include <linux/usbdevice_fs.h>
 #include <sys/ioctl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sched.h>
 #include <unistd.h>
 #include <errno.h>
@@ -41,6 +42,7 @@ struct Stream {
     std::atomic<size_t> rpos{0};
 
     std::atomic<bool> running{false};
+    std::atomic<bool> failed{false};
     std::thread thread;
     std::atomic<int> underruns{0};
     std::atomic<int> errors{0};
@@ -120,36 +122,53 @@ void run(Stream* s) {
     sched_param sp{};
     sp.sched_priority = 2;
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);  // может не разрешиться — не страшно
+    int inflight = 0;
     for (int i = 0; i < kUrbs; i++) {
         auto* u = allocUrb(*s);
         s->urbs.push_back(u);
         fill(*s, u);
         if (ioctl(s->fd, USBDEVFS_SUBMITURB, u) < 0) { LOGE("submit %d", errno); s->errors++; }
+        else inflight++;
     }
-    while (s->running.load()) {
+    // Ни одного пакета в очереди — карта не принимает звук: выходим, а не ждём вечно.
+    if (inflight == 0) s->failed = true;
+    int idle = 0;
+    while (s->running.load() && inflight > 0) {
+        // Ждём завершения пакета не дольше 100 мс, чтобы остановка никогда не зависала.
+        pollfd pf{s->fd, POLLOUT | POLLWRNORM, 0};
+        int pr = poll(&pf, 1, 100);
+        if (pr < 0 && errno != EINTR) { LOGE("poll %d", errno); s->failed = true; break; }
+        if (pf.revents & (POLLERR | POLLHUP)) { LOGE("poll hup"); s->failed = true; break; }
         usbdevfs_urb* done = nullptr;
-        if (ioctl(s->fd, USBDEVFS_REAPURB, &done) < 0) {
-            if (errno == EINTR) continue;
+        if (ioctl(s->fd, USBDEVFS_REAPURBNDELAY, &done) < 0) {
+            if (errno == EAGAIN || errno == EINTR) {
+                if (++idle > 20) { LOGE("нет ответа карты 2 с"); s->failed = true; break; }
+                continue;
+            }
             LOGE("reap %d", errno);
             s->errors++;
-            if (errno == ENODEV || errno == ESHUTDOWN) break;
-            usleep(1000);
-            continue;
+            s->failed = true;
+            break;
         }
+        idle = 0;
+        inflight--;
         if (!s->running.load()) break;
         fill(*s, done);
         if (ioctl(s->fd, USBDEVFS_SUBMITURB, done) < 0) {
             LOGE("resubmit %d", errno);
             s->errors++;
-            if (errno == ENODEV) break;
-        }
+        } else inflight++;
     }
+    if (inflight == 0 && s->running.load()) s->failed = true;
     s->running = false;   // в т.ч. при отключении карты: запись в буфер перестанет ждать
+    if (s->failed.load()) LOGE("поток USB остановлен из-за ошибки карты");
     for (auto* u : s->urbs) ioctl(s->fd, USBDEVFS_DISCARDURB, u);
     // забрать отменённые
-    for (size_t i = 0; i < s->urbs.size(); i++) {
+    for (int k = 0; k < 20 && inflight > 0; k++) {
         usbdevfs_urb* d = nullptr;
-        if (ioctl(s->fd, USBDEVFS_REAPURBNDELAY, &d) < 0) break;
+        if (ioctl(s->fd, USBDEVFS_REAPURBNDELAY, &d) == 0) { inflight--; continue; }
+        if (errno != EAGAIN) break;
+        usleep(5000);
     }
     for (auto* u : s->urbs) { free(u->buffer); free(u); }
     s->urbs.clear();
@@ -192,9 +211,16 @@ JNIEXPORT jint JNICALL JNI(nativeWrite)(JNIEnv* env, jobject, jfloatArray data, 
     if (!s) return -1;
     jfloat* p = env->GetFloatArrayElements(data, nullptr);
     int done = 0;
+    int waited = 0;
     while (done < frames && s->running.load()) {
         size_t free = s->ringFrames - available(*s);
-        if (free == 0) { usleep(1000); continue; }
+        if (free == 0) {
+            // Буфер не освобождается полсекунды — карта не забирает звук.
+            if (++waited > 500) { s->failed = true; s->running = false; break; }
+            usleep(1000);
+            continue;
+        }
+        waited = 0;
         size_t n = (size_t)(frames - done) < free ? (size_t)(frames - done) : free;
         size_t w = s->wpos.load(std::memory_order_relaxed);
         for (size_t i = 0; i < n; i++)
@@ -207,11 +233,15 @@ JNIEXPORT jint JNICALL JNI(nativeWrite)(JNIEnv* env, jobject, jfloatArray data, 
 }
 
 JNIEXPORT jintArray JNICALL JNI(nativeStats)(JNIEnv* env, jobject) {
-    jintArray a = env->NewIntArray(3);
+    jintArray a = env->NewIntArray(4);
     Stream* s = gS;
-    jint v[3] = {0, 0, 0};
-    if (s) { v[0] = s->underruns.load(); v[1] = s->errors.load(); v[2] = s->running.load() ? 1 : 0; }
-    env->SetIntArrayRegion(a, 0, 3, v);
+    jint v[4] = {0, 0, 0, 0};
+    if (s) {
+        v[0] = s->underruns.load(); v[1] = s->errors.load();
+        v[2] = (s->running.load() && !s->failed.load()) ? 1 : 0;
+        v[3] = (jint)(s->framesOut.load() / 48);
+    }
+    env->SetIntArrayRegion(a, 0, 4, v);
     return a;
 }
 }
