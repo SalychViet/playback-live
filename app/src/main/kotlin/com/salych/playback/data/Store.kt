@@ -91,7 +91,7 @@ class Store(context: Context) {
 
     /** Удаляет аудиофайлы, на которые больше не ссылается ни одна песня. */
     fun cleanupAudio(lib: Library) {
-        val used = lib.songs.flatMap { s -> s.clips.values.map { it.file } }.toSet()
+        val used = lib.songs.flatMap { s -> s.clips.values.flatMap { listOfNotNull(it.file, s.warpFile(it)) } }.toSet()
         audioDir.listFiles()?.forEach { if (it.name !in used && !it.name.endsWith(".tmp")) it.delete() }
     }
 

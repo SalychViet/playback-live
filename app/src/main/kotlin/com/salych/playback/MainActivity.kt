@@ -53,6 +53,25 @@ class MainActivity : ComponentActivity() {
                 }
             }.start()
         }
+        val tr = intent.getIntExtra("debug_transpose", -99)
+        if (tr != -99) {
+            intent.removeExtra("debug_transpose")
+            model.lib.songs.getOrNull(intent.getIntExtra("debug_scene", 0))?.let { model.setWarp(it.id, transpose = tr) }
+        }
+        val play = intent.getIntExtra("debug_play", -1)
+        if (play >= 0) { intent.removeExtra("debug_play"); model.lib.songs.getOrNull(play)?.let { model.launch(it.id) } }
+        if (intent.getBooleanExtra("debug_stop", false)) { intent.removeExtra("debug_stop"); model.stop() }
+        val bpm = intent.getFloatExtra("debug_bpm", -1f)
+        if (bpm > 0) {
+            intent.removeExtra("debug_bpm")
+            model.lib.songs.getOrNull(intent.getIntExtra("debug_scene", 0))?.let { model.setSceneTempo(it.id, bpm = bpm.toDouble()) }
+        }
+        if (intent.getBooleanExtra("debug_status", false)) {
+            intent.removeExtra("debug_status")
+            java.io.File(filesDir, "status.txt").writeText(model.debugStatus())
+        }
+        val bench = intent.getIntExtra("debug_warpbench", -1)
+        if (bench >= 0) { intent.removeExtra("debug_warpbench"); model.debugWarpBench(bench) }
         val test = intent.getIntExtra("debug_test", -1)
         if (test >= 0) { intent.removeExtra("debug_test"); model.testOutput(test) }
         val n = intent.getIntExtra("debug_launch", -1)

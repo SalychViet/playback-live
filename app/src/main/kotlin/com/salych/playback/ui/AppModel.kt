@@ -19,6 +19,7 @@ import com.salych.playback.audio.DeviceStatus
 import com.salych.playback.audio.Devices
 import com.salych.playback.audio.LinkBridge
 import com.salych.playback.audio.UsbAudio
+import com.salych.playback.audio.Warp
 import com.salych.playback.audio.MixParams
 import com.salych.playback.audio.OutDevice
 import com.salych.playback.audio.PlaybackService
@@ -290,13 +291,17 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     }
                     updateSong(songId) { s ->
                         val title = if (s.title.startsWith("Song ") && s.clips.isEmpty()) clip.name else s.title
-                        s.copy(title = title, clips = s.clips + (track.id to clip))
+                        // Темп из имени файла («(115 Bpm)», «_124_») — для пустой сцены сразу темп и исходный темп.
+                        val nameBpm = if (s.clips.isEmpty()) bpmFromName(clip.name) else null
+                        s.copy(title = title, clips = s.clips + (track.id to clip),
+                            bpm = nameBpm ?: s.bpm, origBpm = nameBpm ?: s.origBpm)
                     }
                 } catch (e: Exception) {
                     message = "$label: ${e.message}"
                 }
             }
             importing = null
+            if (song(songId)?.warped == true) scheduleWarp(songId, immediate = true)
             cleanup()
         }
     }
@@ -331,6 +336,112 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         s.copy(clips = s.clips.mapValues { (_, o) ->
             if (start != null) o.withTrim(o.startSec + d, o.endEff) else o.withTrim(o.startSec, o.endEff + d)
         })
+    }
+
+    // ---------- Варпинг ----------
+
+    /** Прогресс пересчёта сцены 0..1 (нет ключа — готово или не нужно). */
+    val warpProgress = androidx.compose.runtime.mutableStateMapOf<String, Float>()
+    private val warpQueue = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    private var warpDebounce: Job? = null
+
+    // Отдельный init после полей варпа: блоки init и поля инициализируются по порядку в файле.
+    init {
+        viewModelScope.launch { warpWorker() }
+        lib.songs.filter { it.warped }.forEach { s -> warpQueue.trySend(s.id) }
+    }
+
+    /** Готов ли пересчитанный звук всех клипов сцены. */
+    fun warpReady(s: Song): Boolean = !s.warped || s.clips.values.all { c -> s.warpFile(c)?.let { store.audioFile(it).exists() } ?: true }
+
+    /** Аудио клипа для запуска: пересчитанный файл (если варп) и обрезка по флажкам. */
+    private fun clipFor(s: Song, c: Clip): ClipData? {
+        val wf = s.warpFile(c)
+        if (wf != null && store.audioFile(wf).exists()) {
+            val d = cache.get(wf, c.channels, c.sampleRate) ?: return null
+            val r = s.timeRatio
+            val from = (c.startSec * r * c.sampleRate).toLong()
+            val to = (c.endEff * r * c.sampleRate).toLong()
+            return d.slice(from, to)
+        }
+        if (wf != null) message = "«${s.title}»: пересчёт ещё идёт — сейчас исходный темп, переключится сам"
+        return cache.get(c.file, c.channels, c.sampleRate)?.slice(c.startFrame, c.endFrame)
+    }
+
+    /** Поставить сцену в очередь на пересчёт (с задержкой, пока крутят темп). */
+    fun scheduleWarp(id: String, immediate: Boolean = false) {
+        warpDebounce?.cancel()
+        warpDebounce = viewModelScope.launch {
+            if (!immediate) delay(800)
+            warpQueue.send(id)
+        }
+    }
+
+    private suspend fun warpWorker() {
+        for (id in warpQueue) {
+            val s = song(id) ?: continue
+            if (warpReady(s)) { warpProgress.remove(id); syncPlaying(id); cleanup(); continue }
+            val clips = s.clips.values.toList()
+            warpProgress[id] = 0f
+            val ok = withContext(Dispatchers.Default) {
+                var good = true
+                clips.forEachIndexed { k, c ->
+                    val name = s.warpFile(c) ?: return@forEachIndexed
+                    val out = store.audioFile(name)
+                    if (out.exists()) return@forEachIndexed
+                    val tmp = store.audioFile("$name.tmp")
+                    val n = Warp.render(store.audioFile(c.file), tmp, c.channels, c.sampleRate, s.timeRatio, s.transpose.toDouble()) { p ->
+                        warpProgress[id] = (k + p) / clips.size
+                        // отменяем, если темп/тон уже снова поменяли
+                        song(id)?.warpFile(c) == name
+                    }
+                    if (n > 0 && tmp.renameTo(out)) Unit else { tmp.delete(); good = false }
+                }
+                good
+            }
+            warpProgress.remove(id)
+            val now = song(id)
+            if (now != null && !warpReady(now)) warpQueue.send(id)   // настройки поменялись, пока считали
+            else if (!ok) message = "«${s.title}»: не удалось пересчитать аудио"
+            else syncPlaying(id)
+            cleanup()
+        }
+    }
+
+    /** Что сейчас загружено в играющую сцену: растяжение и тон. */
+    private var playingKey = "1.0|0"
+    private var playingRatio = 1.0
+    private fun warpKey(s: Song) = if (s.warped) "${s.timeRatio}|${s.transpose}" else "1.0|0"
+
+    /** Играющая сцена переходит на актуальный темп/тон (когда пересчёт готов). */
+    private fun syncPlaying(id: String) {
+        val s = song(id) ?: return
+        if (engine.playingScene != id || !warpReady(s)) return
+        val key = warpKey(s)
+        if (key == playingKey) {
+            engine.setTempo(Tempo(s.bpm, s.sigNum, s.sigDen))
+            return
+        }
+        val arr = arrayOfNulls<ClipData>(MAX_TRACKS)
+        lib.tracks.forEachIndexed { i, t -> s.clips[t.id]?.let { c -> arr[i] = clipFor(s, c) } }
+        val ratio = if (s.warped) s.timeRatio else 1.0
+        engine.swap(id, arr, ratio / playingRatio, Tempo(s.bpm, s.sigNum, s.sigDen))
+        playingKey = key
+        playingRatio = ratio
+        if (settings.linkEnabled && settings.linkSendTempo) LinkBridge.setTempo(s.bpm)
+    }
+
+    /** Варпинг сцены: [follow] — аудио следует темпу сцены; [origBpm] — исходный темп; [transpose] — полутоны. */
+    fun setWarp(id: String, follow: Boolean? = null, origBpm: Double? = null, transpose: Int? = null) {
+        updateSong(id) { s ->
+            var o = s.origBpm
+            val f = follow ?: s.followTempo
+            if (follow == true) o = s.bpm          // включили: аудио сейчас в темпе сцены
+            if (follow == false) o = 0.0
+            if (origBpm != null && f) o = origBpm.coerceIn(20.0, 999.0)
+            s.copy(origBpm = o, followTempo = f, transpose = (transpose ?: s.transpose).coerceIn(-12, 12))
+        }
+        scheduleWarp(id)
     }
 
     /** Громкости клипов сцены по номеру трека. */
@@ -396,6 +507,16 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun bpmFromName(name: String): Double? {
+        Regex("(\\d{2,3}(?:[.,]\\d+)?)\\s*bpm", RegexOption.IGNORE_CASE).find(name)?.let {
+            it.groupValues[1].replace(',', '.').toDoubleOrNull()?.takeIf { v -> v in 40.0..250.0 }?.let { v -> return v }
+        }
+        Regex("(?:^|[_\\s-])(\\d{2,3})(?=[_\\s-]|$)").findAll(name).forEach {
+            it.groupValues[1].toDoubleOrNull()?.takeIf { v -> v in 60.0..200.0 }?.let { v -> return v }
+        }
+        return null
+    }
+
     private fun cleanup() {
         val l = lib
         viewModelScope.launch(Dispatchers.IO) {
@@ -410,13 +531,18 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         val s = song(songId) ?: return
         val arr = arrayOfNulls<ClipData>(MAX_TRACKS)
         lib.tracks.forEachIndexed { i, t ->
-            s.clips[t.id]?.let { c -> arr[i] = cache.get(c.file, c.channels, c.sampleRate)?.slice(c.startFrame, c.endFrame) }
+            s.clips[t.id]?.let { c -> arr[i] = clipFor(s, c) }
         }
-        if (settings.linkEnabled && settings.linkSendTempo) LinkBridge.setTempo(s.bpm)
+        // Пересчёт ещё не готов — играем исходник, и метроном в исходном темпе, чтобы совпадали.
+        val ready = warpReady(s)
+        val bpm = if (!ready && s.timeRatio != 1.0) s.origBpm else s.bpm
+        playingKey = if (ready) warpKey(s) else "1.0|0"
+        playingRatio = if (ready) s.timeRatio else 1.0
+        if (settings.linkEnabled && settings.linkSendTempo) LinkBridge.setTempo(bpm)
         val mt = lib.metro
         // Без ожидания такта: сцена стартует сразу.
         engine.launch(s.id, arr, false,
-            Tempo(s.bpm, s.sigNum, s.sigDen), mt.countInBars, clipGains(s))
+            Tempo(bpm, s.sigNum, s.sigDen), mt.countInBars, clipGains(s))
         PlaybackService.start(ctx)
         warm(nextAfter(s.id))
     }
@@ -432,13 +558,44 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** Темп/размер сцены. Если она играет — метроном и Link меняются сразу. */
     fun setSceneTempo(id: String, bpm: Double? = null, sig: Pair<Int, Int>? = null) {
-        updateSong(id) { s -> s.copy(bpm = bpm ?: s.bpm, sigNum = sig?.first ?: s.sigNum, sigDen = sig?.second ?: s.sigDen) }
+        updateSong(id) { s ->
+            // Первая смена темпа: запоминаем, в каком темпе записано аудио.
+            val o = if (bpm != null && s.followTempo && s.origBpm <= 0 && s.clips.isNotEmpty()) s.bpm else s.origBpm
+            s.copy(bpm = bpm ?: s.bpm, sigNum = sig?.first ?: s.sigNum, sigDen = sig?.second ?: s.sigDen, origBpm = o)
+        }
         val s = song(id) ?: return
+        if (bpm != null && s.followTempo && s.origBpm > 0) {
+            // Темп аудио: метроном перейдёт вместе с музыкой, когда пересчёт будет готов.
+            scheduleWarp(id)
+            if (play.sceneId == id && sig != null) engine.setTempo(Tempo(engine.currentBpm, s.sigNum, s.sigDen))
+            return
+        }
         if (play.sceneId == id) {
             engine.setTempo(Tempo(s.bpm, s.sigNum, s.sigDen))
             if (bpm != null && settings.linkEnabled && settings.linkSendTempo) LinkBridge.setTempo(s.bpm)
         }
     }
+
+    /** Замер скорости варпа: клипы сцены [index] → временные файлы (темп 90%, +2 полутона), результат в files/warp.txt. */
+    fun debugWarpBench(index: Int) {
+        val s = lib.songs.getOrNull(index) ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            val sb = StringBuilder()
+            for (c in s.clips.values) {
+                val tmp = java.io.File(ctx.cacheDir, "bench.pcm")
+                val t0 = System.nanoTime()
+                val n = Warp.render(store.audioFile(c.file), tmp, c.channels, c.sampleRate, 1.0 / 0.9, 2.0, null)
+                val ms = (System.nanoTime() - t0) / 1_000_000
+                sb.append("${c.name}: ${"%.1f".format(c.fullSeconds)} с аудио, ${c.channels} кан → ${ms} мс, кадров $n (ожидалось ${(c.frames / 0.9).toLong()})\n")
+                tmp.delete()
+            }
+            java.io.File(ctx.filesDir, "warp.txt").writeText(sb.toString())
+        }
+    }
+
+    fun debugStatus(): String = "scene=${engine.playingScene} pos=${"%.2f".format(engine.positionSec)} metroBpm=${engine.currentBpm} " +
+        "beat=${engine.metroBeat} key=$playingKey ratio=$playingRatio warp=${warpProgress.toMap()} " +
+        "meters=" + engine.meters.take(4).joinToString(",") { "%.3f".format(it) } + "\n"
 
     fun debugLaunch(index: Int) {
         val s = lib.songs.getOrNull(index) ?: return

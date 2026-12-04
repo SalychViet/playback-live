@@ -160,8 +160,21 @@ data class Song(
     val clips: Map<String, Clip> = emptyMap(),
     /** Синхронизация: флажки начала (и конца) всех треков сцены двигаются вместе. */
     val syncTrim: Boolean = true,
+    /** Варпинг: исходный темп аудиофайлов; 0 — ещё не задан (запомнится при первой смене темпа). */
+    val origBpm: Double = 0.0,
+    /** Аудио следует темпу сцены (по умолчанию да). */
+    val followTempo: Boolean = true,
+    /** Варпинг: сдвиг тона в полутонах (без смены темпа). */
+    val transpose: Int = 0,
 ) {
-    val seconds: Double get() = clips.values.maxOfOrNull { it.seconds } ?: 0.0
+    /** Во сколько раз длиннее звучит аудио (исходный темп / темп сцены). */
+    val timeRatio: Double get() = if (followTempo && origBpm > 0) origBpm / bpm.coerceAtLeast(1.0) else 1.0
+    /** Нужен пересчёт аудио (темп отличается от исходного или есть сдвиг тона). */
+    val warped: Boolean get() = Math.abs(timeRatio - 1.0) > 1e-4 || transpose != 0
+    /** Имя готового файла клипа для текущего темпа и тона (или null, если варп не нужен). */
+    fun warpFile(c: Clip): String? = if (!warped) null
+        else c.file.substringBeforeLast('.') + "_w" + Math.round(timeRatio * 100000) + "_t" + transpose + ".pcm"
+    val seconds: Double get() = (clips.values.maxOfOrNull { it.seconds } ?: 0.0) * timeRatio
     val sig: String get() = "$sigNum/$sigDen"
 
     fun toJson(): JSONObject {
@@ -169,6 +182,7 @@ data class Song(
         clips.forEach { (k, v) -> c.put(k, v.toJson()) }
         return JSONObject().put("id", id).put("title", title).put("artist", artist)
             .put("bpm", bpm).put("sigNum", sigNum).put("sigDen", sigDen).put("clips", c).put("syncTrim", syncTrim)
+            .put("origBpm", origBpm).put("transpose", transpose).put("followTempo", followTempo)
     }
 
     companion object {
@@ -184,6 +198,9 @@ data class Song(
                 sigDen = o.optInt("sigDen", 4).let { if (it in listOf(1, 2, 4, 8, 16)) it else 4 },
                 clips = clips,
                 syncTrim = o.optBoolean("syncTrim", true),
+                origBpm = o.optDouble("origBpm", 0.0).let { if (it < 20.0) 0.0 else it.coerceAtMost(999.0) },
+                transpose = o.optInt("transpose", 0).coerceIn(-12, 12),
+                followTempo = o.optBoolean("followTempo", true),
             )
         }
     }

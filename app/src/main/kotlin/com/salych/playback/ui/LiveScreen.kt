@@ -176,7 +176,8 @@ private fun SceneRow(
                         Text("+", color = C.Faint, fontSize = 16.sp)
                     }
                 } else {
-                    val clipPlaying = playing && m.play.posSec < c.seconds
+                    val clipSec = c.seconds * s.timeRatio
+                    val clipPlaying = playing && m.play.posSec < clipSec
                     Box(
                         Modifier.fillMaxSize().background(if (clipPlaying) col else col.copy(alpha = 0.45f))
                             .clickable { onClip(t.id) }.padding(horizontal = 5.dp, vertical = 3.dp)
@@ -184,10 +185,10 @@ private fun SceneRow(
                         val fg = if (clipPlaying) col.onColor() else C.Text
                         Column {
                             Label((if (clipPlaying) "▶ " else "") + (if (c.trimmed) "✂ " else "") + c.name, color = fg, size = 11.sp, bold = true)
-                            Label(fmtTime(c.seconds), color = fg.copy(alpha = 0.7f), size = 10.sp)
+                            Label(fmtTime(clipSec), color = fg.copy(alpha = 0.7f), size = 10.sp)
                         }
                         if (clipPlaying) {
-                            val p = (m.play.posSec / c.seconds).toFloat().coerceIn(0f, 1f)
+                            val p = (m.play.posSec / clipSec).toFloat().coerceIn(0f, 1f)
                             Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(p).height(3.dp).background(fg.copy(alpha = 0.8f)))
                         }
                     }
@@ -210,7 +211,13 @@ private fun SceneRow(
             }
             Column(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onEdit).padding(end = 4.dp), verticalArrangement = Arrangement.Center) {
                 Label("${idx + 1}. ${s.title}", color = C.Text, size = 12.sp, bold = true)
-                Label("${fmtBpm(s.bpm)} BPM · ${s.sig}" + if (s.artist.isNotBlank()) " · ${s.artist}" else "", color = C.Accent.copy(alpha = 0.85f), size = 10.sp)
+                val wp = m.warpProgress[s.id]
+                val warpTag = when {
+                    wp != null -> " · ⏳${(wp * 100).toInt()}%"
+                    s.warped -> " · W" + (if (s.transpose != 0) (if (s.transpose > 0) " +" else " ") + s.transpose else "")
+                    else -> ""
+                }
+                Label("${fmtBpm(s.bpm)} BPM · ${s.sig}" + warpTag + if (s.artist.isNotBlank()) " · ${s.artist}" else "", color = C.Accent.copy(alpha = 0.85f), size = 10.sp)
                 if (playing) Box(Modifier.fillMaxWidth(progress).height(2.dp).background(C.Play))
             }
         }
@@ -304,6 +311,7 @@ fun SceneDialog(m: AppModel, s: Song, onTrim: () -> Unit, onClose: () -> Unit) {
                 OutlinedTextField(artist, { artist = it }, label = { Text("Артист") }, singleLine = true, colors = fieldColors())
                 SectionTitle("ТЕМП СЦЕНЫ")
                 TempoEditor(s.bpm) { v -> m.setSceneTempo(s.id, bpm = v) }
+                WarpSection(m, s)
                 SectionTitle("РАЗМЕР ТАКТА")
                 SignaturePicker(s.sigNum, s.sigDen) { n, d -> m.setSceneTempo(s.id, sig = n to d) }
                 Vsp(6.dp)
@@ -325,5 +333,49 @@ fun SceneDialog(m: AppModel, s: Song, onTrim: () -> Unit, onClose: () -> Unit) {
             }
         },
         confirmButton = { TextButton({ save(); onClose() }) { Text("Готово", color = C.Accent) } },
+    )
+}
+
+
+/** Варпинг сцены: аудио следует темпу сцены и/или сдвиг тона. */
+@Composable
+private fun WarpSection(m: AppModel, s: Song) {
+    SectionTitle("ВАРПИНГ АУДИО")
+    val follow = s.followTempo
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Toggle(if (follow) "ТЕМП: ВКЛ" else "ТЕМП: ВЫКЛ", follow, C.Link, Modifier.weight(1f)) { m.setWarp(s.id, follow = !follow) }
+    }
+    Vsp(4.dp)
+    if (follow) {
+        Label("Исходный темп аудиофайлов (в каком темпе они записаны):", size = 11.sp)
+        Vsp(4.dp)
+        TempoEditor(if (s.origBpm > 0) s.origBpm else s.bpm) { v -> m.setWarp(s.id, origBpm = v) }
+        if (s.origBpm <= 0) Label("Сейчас считается, что аудио записано в темпе сцены", size = 11.sp)
+        val pct = 100.0 / s.timeRatio
+        Vsp(4.dp)
+        Label("Скорость: ${"%.1f".format(pct)}%" + if (pct < 75 || pct > 150) " — сильное растяжение, возможны артефакты" else "",
+            color = if (pct < 75 || pct > 150) C.Stop else C.Dim, size = 11.sp)
+    } else {
+        Label("Выключено: темп сцены меняет только метроном, аудио играет как записано", size = 11.sp)
+    }
+    Vsp(8.dp)
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Label("Тональность", color = C.Text, size = 13.sp, bold = true, modifier = Modifier.width(96.dp))
+        Btn("−", Modifier.width(44.dp)) { m.setWarp(s.id, transpose = s.transpose - 1) }
+        Text((if (s.transpose > 0) "+" else "") + s.transpose, color = if (s.transpose == 0) C.Dim else C.Text,
+            fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(40.dp).clickable { m.setWarp(s.id, transpose = 0) })
+        Btn("+", Modifier.width(44.dp)) { m.setWarp(s.id, transpose = s.transpose + 1) }
+        Label("полутонов", size = 11.sp)
+    }
+    Vsp(6.dp)
+    val wp = m.warpProgress[s.id]
+    Label(
+        when {
+            wp != null -> "Пересчёт аудио… ${(wp * 100).toInt()}%"
+            !s.warped -> "Аудио играет как есть"
+            m.warpReady(s) -> "Готово: аудио пересчитано"
+            else -> "Ждёт пересчёта…"
+        },
+        color = if (wp != null) C.Accent else C.Dim, size = 11.sp,
     )
 }

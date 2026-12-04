@@ -115,6 +115,7 @@ class Engine {
             val tempo: Tempo, val countInBars: Int, val gains: FloatArray,
         ) : Cmd()
         class ClipGains(val sceneId: String, val gains: FloatArray) : Cmd()
+        class Swap(val sceneId: String, val clips: Array<ClipData?>, val scale: Double, val tempo: Tempo) : Cmd()
         object Stop : Cmd()
         class SetTempo(val tempo: Tempo) : Cmd()
     }
@@ -192,6 +193,21 @@ class Engine {
                gains: FloatArray = FloatArray(MAX_TRACKS) { 1f }) {
         queue.add(Cmd.Launch(sceneId, clips, quantized, tempo, countInBars, gains))
     }
+
+    /**
+     * Подменить аудио играющей сцены на пересчитанное (новый темп/тон) с того же места песни.
+     * [scale] — во сколько раз новая позиция дальше старой (новое растяжение / старое).
+     * Метроном переходит на [tempo] в тот же момент, чтобы не разойтись с музыкой.
+     */
+    fun swap(sceneId: String, clips: Array<ClipData?>, scale: Double, tempo: Tempo) {
+        queue.add(Cmd.Swap(sceneId, clips, scale, tempo))
+    }
+
+    /** Тактов отсчёта у играющей сцены. */
+    private var lastCountInBars = 0
+
+    /** Темп метронома сейчас. */
+    val currentBpm: Double get() = metroTempo.bpm
 
     /** Громкости клипов играющей сцены (по трекам), меняются на лету. */
     fun setClipGains(sceneId: String, gains: FloatArray) { queue.add(Cmd.ClipGains(sceneId, gains)) }
@@ -407,6 +423,7 @@ class Engine {
                     pending = c
                     pendingScene = c.sceneId
                 }
+                is Cmd.Swap -> if (c.sceneId == playingScene) swapNow(c, rate)
                 is Cmd.ClipGains -> if (c.sceneId == playingScene) {
                     for (t in 0 until MAX_TRACKS) main[t].gain = c.gains.getOrElse(t) { 1f }
                 }
@@ -425,6 +442,25 @@ class Engine {
                 }
             }
         }
+    }
+
+    private fun swapNow(c: Cmd.Swap, rate: Int) {
+        val xf = 1f / (0.03f * rate)
+        for (t in 0 until MAX_TRACKS) {
+            val m = main[t]
+            val clip = c.clips.getOrNull(t)
+            if (!m.active || clip == null) continue
+            tail[t].copyFrom(m); tail[t].fadeStep = -xf
+            m.clip = clip
+            m.step = clip.rate.toDouble() / rate
+            if (m.pos > 0) m.pos *= c.scale
+            m.fade = 0f; m.fadeStep = xf
+        }
+        if (playedFrames > 0) playedFrames = (playedFrames * c.scale).toLong()
+        metroTempo = c.tempo
+        val countIn = (lastCountInBars * c.tempo.barFrames(rate)).toLong()
+        metroCountIn = countIn
+        metroPos = playedFrames + countIn
     }
 
     /** Остановить всё с быстрым затуханием [STOP_FADE_SEC] (клипы и метроном). */
@@ -464,6 +500,7 @@ class Engine {
         metroFade = 1f; metroFadeStep = 0f
         sceneHasClips = c.clips.any { it != null && it.frames > 0 }
         metroCountIn = countIn
+        lastCountInBars = c.countInBars
         countingIn = countIn > 0
         val songDelay = delay + countIn
         run {
