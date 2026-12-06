@@ -66,6 +66,10 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra("debug_bpm")
             model.lib.songs.getOrNull(intent.getIntExtra("debug_scene", 0))?.let { model.setSceneTempo(it.id, bpm = bpm.toDouble()) }
         }
+        if (intent.getBooleanExtra("debug_report", false)) {
+            intent.removeExtra("debug_report")
+            java.io.File(filesDir, "report.txt").writeText(com.salych.playback.ui.CardReport.build(model, this, "тест"))
+        }
         if (intent.getBooleanExtra("debug_status", false)) {
             intent.removeExtra("debug_status")
             java.io.File(filesDir, "status.txt").writeText(model.debugStatus())

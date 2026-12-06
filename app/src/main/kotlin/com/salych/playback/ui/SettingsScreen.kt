@@ -22,6 +22,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +59,9 @@ fun SettingsScreen(m: AppModel) {
         st.error?.takeIf { st.ok }?.let { Label(it, color = C.Accent, size = 12.sp) }
         Vsp(4.dp)
         Btn("Обновить список") { m.openOutput(force = true) }
+
+        SectionTitle("НАДЁЖНОСТЬ ЗВУКА")
+        ReliabilityBlock(m)
 
         SectionTitle("ТЕСТ ВЫХОДОВ")
         Label("Три коротких сигнала только в выбранный выход. Так видно, куда реально идёт звук.", size = 12.sp)
@@ -245,5 +250,33 @@ private fun RouteRow(name: String, color: Color, current: Output, opts: List<Out
                 }
             }
         }
+    }
+}
+
+
+/** Счётчики сбоев и отчёт о карте. */
+@Composable
+private fun ReliabilityBlock(m: AppModel) {
+    val g = m.glitches
+    var notes by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf("") }
+    val ok = g.total == 0
+    val mins = (System.currentTimeMillis() - g.since) / 60000
+    Label(
+        if (ok) "Сбоев нет · счёт идёт $mins мин" else "Сбои за $mins мин: пропуски звука ${g.underruns}, ошибки USB ${g.usbErrors}",
+        color = if (ok) C.Play else C.Stop, size = 13.sp, bold = true,
+    )
+    if (g.slow > 0) Label("Долгих блоков: ${g.slow} (справочно: процессор был занят, буфер это сгладил)", size = 11.sp)
+    m.glitchLog.toList().filter { !it.contains("справочно") }.takeLast(5).asReversed().forEach { Label(it, size = 11.sp) }
+    Label("Для проверки карты: включите плейлист на 30–60 минут и посмотрите сюда. Пропуски — щелчки или провалы звука.", size = 11.sp)
+    Vsp(6.dp)
+    androidx.compose.material3.OutlinedTextField(
+        notes, { notes = it }, Modifier.fillMaxWidth(),
+        label = { Text("Заметки к отчёту: что слышно при тесте выходов, что не так") },
+        colors = fieldColors(), minLines = 2,
+    )
+    Vsp(6.dp)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Btn("Обнулить счётчик") { m.resetGlitches() }
+        Btn("Отчёт о карте ↗", bg = C.Accent, fg = Color.Black) { m.shareCardReport(notes) }
     }
 }

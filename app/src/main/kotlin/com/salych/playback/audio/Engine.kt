@@ -286,6 +286,20 @@ class Engine {
         }
     }
 
+    /** Блоков, которые считались слишком долго (с запуска приложения). */
+    @Volatile var slowBlocks = 0
+        private set
+
+    /**
+     * Счётчики сбоев с открытия вывода: [пропуски звука, ошибки USB, медленные блоки].
+     * Пропуски: у Android — underrun AudioTrack, у прямого USB — пакеты, отправленные без звука.
+     */
+    fun glitchCounters(): IntArray {
+        val u = if (UsbAudio.active != null) UsbAudio.stats() else null
+        val under = u?.get(0) ?: (try { track?.underrunCount } catch (_: Exception) { null } ?: 0)
+        return intArrayOf(under, u?.get(1) ?: 0, slowBlocks)
+    }
+
     /** Карта отключилась или поток USB упал. */
     val usbFailed: Boolean get() = UsbAudio.active != null && UsbAudio.stats()[2] == 0
 
@@ -391,7 +405,10 @@ class Engine {
         while (running) {
             drain(rate)
             pending?.let { startPending(it, rate, frames) }
+            val t0 = System.nanoTime()
             render(out, frames, ch, bufL, bufR)
+            // Расчёт блока дольше, чем он звучит, — процессор не успевает (буфер это сглаживает, но риск пропусков).
+            if (System.nanoTime() - t0 > frames * 1_000_000_000L / rate) slowBlocks++
             if (t == null) {
                 if (!UsbAudio.write(out, frames)) break
                 continue

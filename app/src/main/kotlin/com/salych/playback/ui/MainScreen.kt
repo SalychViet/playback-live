@@ -100,6 +100,12 @@ private fun TopBar(m: AppModel, tab: Tab, onTab: (Tab) -> Unit) {
                     if (p.beat >= 0 && playing != null) BeatDots(playing.sigNum, p.beat)
                 }
             }
+            if (m.glitches.total > 0) {
+                Column(Modifier.padding(end = 10.dp).clickable { onTab(Tab.SETTINGS) }, horizontalAlignment = Alignment.End) {
+                    Label("⚠ СБОИ", color = C.Stop, size = 11.sp, bold = true)
+                    Label("${m.glitches.total}", color = C.Stop, size = 11.sp, bold = true)
+                }
+            }
             if (m.settings.linkEnabled) {
                 Column(Modifier.padding(end = 10.dp), horizontalAlignment = Alignment.End) {
                     Label("LINK", color = C.Link, size = 11.sp, bold = true)

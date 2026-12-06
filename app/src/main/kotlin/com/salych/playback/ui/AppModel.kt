@@ -73,6 +73,57 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     var meters by mutableStateOf(FloatArray(MAX_TRACKS + 1)); private set
     var importing by mutableStateOf<ImportJob?>(null); private set
     var message by mutableStateOf<String?>(null)
+
+    /** Сбои звука с момента [since]: пропуски, ошибки USB, медленные блоки. */
+    data class Glitches(val underruns: Int = 0, val usbErrors: Int = 0, val slow: Int = 0, val since: Long = System.currentTimeMillis()) {
+        /** Слышимые сбои; медленные блоки — справочно (буфер обычно их сглаживает). */
+        val total get() = underruns + usbErrors
+    }
+    var glitches by mutableStateOf(Glitches()); private set
+    /** Последние события сбоев (время, что и во время какой песни). */
+    val glitchLog = ArrayDeque<String>()
+    private var glitchBase = IntArray(3)
+    private var glitchLast = IntArray(3)
+    /** До этого момента счётчики не считаются: поток только открылся и заполняет буфер. */
+    private var glitchWarmUntil = 0L
+    private var glitchTick = 0
+
+    /** Обнулить счётчики сбоев. */
+    fun resetGlitches() {
+        glitchBase = engine.glitchCounters()
+        glitchLast = glitchBase.copyOf()
+        glitchLog.clear()
+        glitches = Glitches()
+    }
+
+    private fun pollGlitches() {
+        val raw = engine.glitchCounters()
+        val now = System.currentTimeMillis()
+        // Вывод переоткрыли (счётчики начались заново) или он ещё прогревается — берём новую точку отсчёта.
+        if (now < glitchWarmUntil || (0 until 3).any { raw[it] < glitchLast[it] }) {
+            for (i in 0 until 3) glitchBase[i] = raw[i] - (glitchLast[i] - glitchBase[i]).coerceAtLeast(0)
+        } else {
+            val names = arrayOf("пропуск звука", "ошибка USB", "долгий блок (справочно)")
+            for (i in 0 until 3) if (raw[i] > glitchLast[i]) {
+                val t = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(now))
+                val where = song(play.sceneId)?.let { "«${it.title}» ${fmtTime(play.posSec)}" } ?: "тишина"
+                glitchLog.addLast("$t ${names[i]} ×${raw[i] - glitchLast[i]} — $where (${status.name})")
+                while (glitchLog.size > 100) glitchLog.removeFirst()
+            }
+        }
+        glitchLast = raw
+        val g = Glitches(raw[0] - glitchBase[0], raw[1] - glitchBase[1], raw[2] - glitchBase[2], glitches.since)
+        if (g != glitches) glitches = g
+    }
+
+    /** Отчёт о карте: собрать и открыть «Поделиться». */
+    fun shareCardReport(notes: String) {
+        try {
+            CardReport.share(ctx, CardReport.build(this, ctx, notes))
+        } catch (e: Exception) {
+            message = "Отчёт не отправлен: ${e.message}"
+        }
+    }
     var linkPeers by mutableStateOf(0); private set
     var linkTempo by mutableStateOf(120.0); private set
 
@@ -135,7 +186,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 java.io.File(ctx.filesDir, "diag.txt").writeText(
                     "device=${d.key} ch=${d.channels} rate=${d.rate} mode=$pos\n${engine.status}\n${engine.status.diag}\n")
             } catch (_: Exception) {}
-            withContext(Dispatchers.Main) { status = engine.status }
+            withContext(Dispatchers.Main) { status = engine.status; glitchWarmUntil = System.currentTimeMillis() + 2000 }
         }
     }
 
@@ -164,7 +215,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                         "usbdirect ok=$ok err=$err stats=${st.joinToString()}\nmixer=${UsbAudio.mixerLog}\nraw=${UsbAudio.lastRaw}\n${engine.status}\n${engine.status.diag}\n")
                 } catch (_: Exception) {}
                 usbOpening = false
-                withContext(Dispatchers.Main) { status = engine.status }
+                withContext(Dispatchers.Main) { status = engine.status; glitchWarmUntil = System.currentTimeMillis() + 2000 }
             }
         }
     }
@@ -652,6 +703,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                 play = PlayInfo(sc, pend, pos, engine.metroBeat, engine.countingIn)
             }
             if (sc != null) lastScene = sc
+            if (++glitchTick % 12 == 0) pollGlitches()   // ~2 раза в секунду
             if (sc != prevScene && settings.linkEnabled && settings.linkStartStop) {
                 if (sc != null && prevScene == null) LinkBridge.setPlaying(true)
                 if (sc == null && pend == null) LinkBridge.setPlaying(false)
