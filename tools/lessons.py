@@ -69,6 +69,21 @@ LESSONS = [
         ([("ui", "search")], "Во вкладке SEARCH песни ищутся по первой букве названия или по артисту. Нажмите на песню — она добавится в конец плейлиста."),
         ([("ui", "list")], "Если плейлист пуст, на экране STAGE показываются все песни по порядку из LIVE."),
     ]),
+    ("06_warping", "Варпинг: темп и тональность. Звук песни", [("tab", 0), ("ui", "close"), ("scenew", 108)], [
+        ([("play", 4)], "Варпинг — это смена темпа песни без смены тона и смена тональности без смены темпа. Покажем на песне Last Christmas."),
+        ([("ui", "scene:4")], "Нажмите на название песни в колонке сцен — откроются её настройки. Нам нужны блоки Темп сцены и Варпинг аудио."),
+        ([], "Переключатель Темп включён — значит, аудио следует за темпом сцены. Исходный темп — это темп, в котором записан файл. У этой песни сто двадцать два."),
+        ([("bpm", 128, 4)], "Поднимем темп сцены до ста двадцати восьми. Приложение пересчитывает аудио заранее, прямо во время игры. Прогресс виден внизу блока."),
+        ([], "Когда пересчёт готов, песня сама переходит на новый темп с того же места, и метроном вместе с ней. Скорость — сто пять процентов."),
+        ([("transpose", 2, 4)], "Тональность меняется кнопками плюс и минус, по полутону. Поднимем на два полутона — темп при этом не меняется."),
+        ([], "Если скорость сильно отличается от исходной — меньше семидесяти пяти или больше ста пятидесяти процентов, — появится предупреждение: возможны искажения звука."),
+        ([], "Чтобы вернуть как было, нажмите на цифру тональности — она сбросится в ноль. А если аудио должно играть как записано, выключите переключатель Темп."),
+        ([("ui", "trim:4")], "Теперь о звуке песни. В редакторе клипов у каждого трека свой регулятор громкости — от минус тридцати до плюс двенадцати децибел."),
+        ([], "Здесь же флажки начала и конца. Если включить СИНХРО, флажки и громкость двигаются сразу на всех треках сцены."),
+        ([("ui", "close")], "Общую громкость трека, панораму, кнопки M, S и CUE задаёт микшер внизу экрана LIVE. Громкость клика — в канале CLICK справа."),
+        ([("tab", 3)], "А выход звука, буфер и маршрутизация — в настройках, о них пятый урок. Совет для концерта: если слышны щелчки, увеличьте буфер."),
+        ([("stop", True), ("tab", 0)], "Варпинг готов к сцене. Удачных выступлений!"),
+    ]),
     ("05_nastroiki", "Настройки и звуковая карта", [("tab", 3), ("ui", "scroll:0")], [
         ([], "В настройках сверху выбирается выход звука. В режиме Авто приложение само берёт USB-карту, если она подключена."),
         ([], "Блок Надёжность звука считает пропуски звука. Если что-то не так, кнопка Отчёт о карте соберёт всё о карте и телефоне в файл, который можно отправить."),
@@ -101,6 +116,8 @@ def act(kind, val):
         "clearloc": ["--ez", "debug_clearloc", "true"],
         "scenew": ["--ef", "debug_scenew", str(val)],
         "ui": ["--es", "debug_ui", str(val)],
+        "bpm": ["--ef", "debug_bpm", str(val[0]), "--ei", "debug_scene", str(val[1])] if isinstance(val, tuple) else [],
+        "transpose": ["--ei", "debug_transpose", str(val[0]), "--ei", "debug_scene", str(val[1])] if isinstance(val, tuple) else [],
     }[kind]
     adb("shell", "am", "start", "-n", ACT, *extra, check=False)
 
@@ -112,6 +129,18 @@ def dur(path):
 def srt_time(t):
     ms = int(round(t * 1000))
     return "%02d:%02d:%02d,%03d" % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
+
+
+def restore_library(backup):
+    """Остановить приложение, вернуть library.json из копии и запустить снова."""
+    if os.path.getsize(backup) < 10:
+        return
+    adb("shell", "am", "force-stop", "com.salych.playback", check=False)
+    with open(backup, "rb") as f:
+        subprocess.run([ADB, "-s", DEVICE, "exec-in", "run-as", "com.salych.playback", "sh", "-c", "cat > files/library.json"],
+                       stdin=f, check=True)
+    adb("shell", "am", "start", "-n", ACT, check=False)
+    time.sleep(2)
 
 
 def make_lesson(idx):
@@ -130,7 +159,11 @@ def make_lesson(idx):
         total = round((speech + TAIL) * FPS) / FPS   # целое число кадров — видео и звук совпадут точно
         sh("ffmpeg", "-y", "-v", "error", "-i", aiff, "-af", f"apad=whole_dur={total}", "-ar", "48000", "-ac", "1", "-t", str(total), wav)
         lens.append(total)
-    # 2) подготовка экрана
+    # 2) копия библиотеки: урок может менять песни (темп, локаторы) — после записи вернём как было
+    backup = os.path.join(wd, "library.json")
+    with open(backup, "w") as f:
+        f.write(adb("shell", "run-as", "com.salych.playback", "cat", "files/library.json").stdout)
+    # подготовка экрана
     sh(ADB, "-s", DEVICE, "shell", "am", "start", "-n", ACT, check=False)
     time.sleep(1.5)
     for k, v in setup:
@@ -145,8 +178,8 @@ def make_lesson(idx):
                                 "--time-limit", str(math.ceil(need)), remote],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(LEAD - 0.2)
-        for k, v in actions:
-            act(k, v)
+        for a in actions:
+            act(a[0], a[1] if len(a) == 2 else tuple(a[1:]))
         rec.wait()
         time.sleep(0.3)
         raw = os.path.join(wd, f"raw{i}.mp4")
@@ -159,6 +192,7 @@ def make_lesson(idx):
            "-frames:v", str(round(lens[i] * FPS)), "-an", "-c:v", "libx264", "-preset", "medium", "-crf", "20",
            os.path.join(wd, f"v{i}.mp4"))
         print(f"  шаг {i + 1}/{len(steps)}: {lens[i]:.2f} с")
+    restore_library(backup)
     # 4) склейка
     with open(os.path.join(wd, "v.txt"), "w") as f:
         f.writelines(f"file 'v{i}.mp4'\n" for i in range(len(steps)))
@@ -186,7 +220,8 @@ def make_lesson(idx):
 
 
 def main():
-    want = [int(x) - 1 for x in sys.argv[1:]] or range(len(LESSONS))
+    nums = [l[0][:2] for l in LESSONS]
+    want = [nums.index("%02d" % int(x)) for x in sys.argv[1:]] or range(len(LESSONS))
     res = [make_lesson(i) for i in want]
     print("\nГотово:")
     for name, dv, da in res:
