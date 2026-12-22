@@ -113,7 +113,13 @@ class Engine {
         class Launch(
             val sceneId: String, val clips: Array<ClipData?>, val quantized: Boolean,
             val tempo: Tempo, val countInBars: Int, val gains: FloatArray,
+            /** С какого места песни начать, кадры карты (0 — с начала). */
+            val startFrames: Long = 0,
         ) : Cmd()
+        /** Перейти в место песни [target] (кадры карты): сразу или на начале следующего такта. */
+        class Seek(val sceneId: String, val target: Long, val quantized: Boolean) : Cmd()
+        /** Пауза на начале следующего такта. */
+        class Pause(val sceneId: String) : Cmd()
         class ClipGains(val sceneId: String, val gains: FloatArray) : Cmd()
         class Swap(val sceneId: String, val clips: Array<ClipData?>, val scale: Double, val tempo: Tempo) : Cmd()
         object Stop : Cmd()
@@ -180,7 +186,30 @@ class Engine {
         private set
     @Volatile var status: DeviceStatus = DeviceStatus("—", 2, 48000, 0, false)
 
-    val positionSec: Double get() = max(0L, playedFrames).toDouble() / outRate
+    /** Сдвиг позиции песни относительно playedFrames (после запуска с места или перехода), кадры карты. */
+    @Volatile private var posOffset = 0L
+    /** Полные клипы играющей сцены — для переходов назад. */
+    private val sceneClips = arrayOfNulls<ClipData>(MAX_TRACKS)
+    private var pendingSeek: Cmd.Seek? = null
+    /** Место песни (кадры), где сработает ожидающий переход. */
+    private var seekAt = 0L
+    /** Куда перейдём на следующем такте, сек; -1 — перехода не ждём. */
+    @Volatile var seekTargetSec = -1.0
+        private set
+    private var pauseAt = -1L
+    /** Пауза ждёт конца такта. */
+    @Volatile var pausePending = false
+        private set
+    /** Место песни, где встали на паузу, сек (-1 — паузы не было). Читает UI. */
+    @Volatile var pausedSec = -1.0
+        private set
+    @Volatile var pausedScene: String? = null
+        private set
+
+    val positionSec: Double get() {
+        val pf = playedFrames
+        return max(0L, if (pf < 0) posOffset else pf + posOffset).toDouble() / outRate
+    }
 
     private var thread: Thread? = null
     @Volatile private var running = false
@@ -190,8 +219,19 @@ class Engine {
 
     /** [quantized] — старт с начала следующего такта Ableton Link (если Link включён). */
     fun launch(sceneId: String, clips: Array<ClipData?>, quantized: Boolean, tempo: Tempo, countInBars: Int,
-               gains: FloatArray = FloatArray(MAX_TRACKS) { 1f }) {
-        queue.add(Cmd.Launch(sceneId, clips, quantized, tempo, countInBars, gains))
+               gains: FloatArray = FloatArray(MAX_TRACKS) { 1f }, startSec: Double = 0.0) {
+        queue.add(Cmd.Launch(sceneId, clips, quantized, tempo, countInBars, gains, (startSec * outRate).toLong().coerceAtLeast(0L)))
+    }
+
+    /** Пауза играющей сцены на начале следующего такта (повторно — отменить ожидание). */
+    fun pause(sceneId: String) { queue.add(Cmd.Pause(sceneId)) }
+
+    /** Отменить переход, который ждёт такта. */
+    fun cancelSeek() { queue.add(Cmd.Seek("", -1L, false)) }
+
+    /** Переход внутри играющей сцены на [sec] секунд песни; [quantized] — на начале следующего такта. */
+    fun seek(sceneId: String, sec: Double, quantized: Boolean) {
+        queue.add(Cmd.Seek(sceneId, (sec * outRate).toLong().coerceAtLeast(0L), quantized))
     }
 
     /**
@@ -441,6 +481,28 @@ class Engine {
                     pendingScene = c.sceneId
                 }
                 is Cmd.Swap -> if (c.sceneId == playingScene) swapNow(c, rate)
+                is Cmd.Pause -> if (c.sceneId == playingScene) {
+                    if (pausePending) { pausePending = false; pauseAt = -1L }
+                    else if (playedFrames < 0) pauseNow(posOffset, rate)
+                    else {
+                        val bar = metroTempo.barFrames(rate)
+                        val song = playedFrames + posOffset
+                        pauseAt = (Math.ceil(song / bar - 1e-9) * bar).toLong()
+                        pausePending = true
+                    }
+                }
+                is Cmd.Seek -> if (c.target < 0) { pendingSeek = null; seekTargetSec = -1.0 }
+                else if (c.sceneId == playingScene) {
+                    val song = playedFrames + posOffset
+                    if (c.quantized && playedFrames >= 0) {
+                        val bar = metroTempo.barFrames(rate)
+                        seekAt = (Math.ceil(song / bar - 1e-9) * bar).toLong()
+                        pendingSeek = c
+                        seekTargetSec = c.target.toDouble() / rate
+                    } else {
+                        seekNow(c.target, 0, rate)
+                    }
+                }
                 is Cmd.ClipGains -> if (c.sceneId == playingScene) {
                     for (t in 0 until MAX_TRACKS) main[t].gain = c.gains.getOrElse(t) { 1f }
                 }
@@ -455,6 +517,8 @@ class Engine {
                 Cmd.Stop -> {
                     pending = null
                     pendingScene = null
+                    pendingSeek = null; seekTargetSec = -1.0
+                    pausePending = false; pauseAt = -1L; pausedScene = null; pausedSec = -1.0
                     stopAll(rate)
                 }
             }
@@ -463,25 +527,95 @@ class Engine {
 
     private fun swapNow(c: Cmd.Swap, rate: Int) {
         val xf = 1f / (0.03f * rate)
+        val counting = playedFrames < 0
+        posOffset = (posOffset * c.scale).toLong()
+        if (!counting) playedFrames = (playedFrames * c.scale).toLong()
+        val song = playedFrames + posOffset
         for (t in 0 until MAX_TRACKS) {
-            val m = main[t]
             val clip = c.clips.getOrNull(t)
+            sceneClips[t] = clip
+            val m = main[t]
             if (!m.active || clip == null) continue
             tail[t].copyFrom(m); tail[t].fadeStep = -xf
-            m.clip = clip
             m.step = clip.rate.toDouble() / rate
-            if (m.pos > 0) m.pos *= c.scale
+            if (counting) {
+                // ещё идёт отсчёт: голос ждёт, звук начнётся с места запуска
+                m.clip = clip.slice((posOffset * m.step).toLong(), clip.frames)
+            } else {
+                m.clip = clip
+                m.pos = song * m.step
+            }
             m.fade = 0f; m.fadeStep = xf
         }
-        if (playedFrames > 0) playedFrames = (playedFrames * c.scale).toLong()
+        if (pendingSeek != null) seekAt = (seekAt * c.scale).toLong()
         metroTempo = c.tempo
         val countIn = (lastCountInBars * c.tempo.barFrames(rate)).toLong()
-        metroCountIn = countIn
-        metroPos = playedFrames + countIn
+        metroCountIn = if (counting) countIn + posOffset else 0L
+        metroPos = song + countIn
+    }
+
+    /** Встать на паузу: всё затихает за 5 мс, место [at] (кадры песни) запоминается. */
+    private fun pauseNow(at: Long, rate: Int) {
+        val scene = playingScene
+        pausePending = false; pauseAt = -1L
+        pendingSeek = null; seekTargetSec = -1.0
+        val step = -1f / (0.005f * rate)
+        for (t in 0 until MAX_TRACKS) {
+            val m = main[t]
+            if (m.active) { tail[t].copyFrom(m); tail[t].fadeStep = step }
+            m.active = false; m.clip = null
+        }
+        metroOn = false; metroBeat = -1; meters[MAX_TRACKS] = 0f
+        countingIn = false
+        pausedSec = at.toDouble() / rate
+        pausedScene = scene
+        playingScene = null
+    }
+
+    /** Переход: в начале этого блока песня оказывается в [target] − [d] (переход ровно через [d] кадров). */
+    private fun seekNow(target: Long, d: Int, rate: Int) {
+        pendingSeek = null; seekTargetSec = -1.0
+        val countIn = (lastCountInBars * metroTempo.barFrames(rate)).toLong()
+        if (playedFrames < 0) {
+            // во время отсчёта: песня начнётся с нового места
+            posOffset = target
+            for (t in 0 until MAX_TRACKS) {
+                val m = main[t]
+                val clip = sceneClips[t]
+                if (clip == null) { m.active = false; m.clip = null; continue }
+                m.step = clip.rate.toDouble() / rate
+                val from = (target * m.step).toLong()
+                if (from >= clip.frames) { m.active = false; m.clip = null; continue }
+                m.clip = clip.slice(from, clip.frames)
+                if (!m.active) { m.pos = playedFrames * m.step; m.fade = 0f; m.fadeStep = 1f / (0.002f * rate); m.active = true }
+            }
+            metroCountIn = countIn + posOffset
+            metroPos = playedFrames + posOffset + countIn
+            return
+        }
+        val song = target - d
+        posOffset = song - playedFrames
+        val xf = 1f / (0.005f * rate)
+        for (t in 0 until MAX_TRACKS) {
+            val m = main[t]
+            if (m.active) { tail[t].copyFrom(m); tail[t].fadeStep = -xf }
+            val clip = sceneClips[t]
+            if (clip == null) { m.active = false; m.clip = null; continue }
+            m.step = clip.rate.toDouble() / rate
+            m.pos = song * m.step
+            if (m.pos >= clip.frames) { m.active = false; m.clip = null; continue }
+            m.clip = clip
+            m.fade = 0f; m.fadeStep = xf; m.active = true
+        }
+        countingIn = false
+        metroCountIn = 0L
+        metroPos = song + countIn
     }
 
     /** Остановить всё с быстрым затуханием [STOP_FADE_SEC] (клипы и метроном). */
     private fun stopAll(rate: Int) {
+        pendingSeek = null; seekTargetSec = -1.0
+        pausePending = false; pauseAt = -1L
         val step = -1f / (STOP_FADE_SEC * rate)
         for (t in 0 until MAX_TRACKS) {
             val m = main[t]
@@ -508,15 +642,18 @@ class Engine {
         }
         pending = null
         pendingScene = null
+        pendingSeek = null; seekTargetSec = -1.0
+        pausePending = false; pauseAt = -1L; pausedScene = null; pausedSec = -1.0
         val fadeOut = -1f / (0.02f * rate)
+        val start = c.startFrames
         // Отсчёт: метроном начинает с доли 1 вместе с ним, песня — после countIn тактов.
         val countIn = (c.countInBars * c.tempo.barFrames(rate)).toLong()
         metroTempo = c.tempo
-        metroPos = -delay.toLong()
+        metroPos = start - delay.toLong()
         metroOn = true
         metroFade = 1f; metroFadeStep = 0f
         sceneHasClips = c.clips.any { it != null && it.frames > 0 }
-        metroCountIn = countIn
+        metroCountIn = countIn + start
         lastCountInBars = c.countInBars
         countingIn = countIn > 0
         val songDelay = delay + countIn
@@ -525,15 +662,18 @@ class Engine {
                         val m = main[t]
                         if (m.active) { tail[t].copyFrom(m); tail[t].fadeStep = fadeOut }
                         val clip = c.clips.getOrNull(t)
-                        if (clip != null && clip.frames > 0) {
+                        sceneClips[t] = clip
+                        val from = if (clip != null) (start * clip.rate.toDouble() / rate).toLong() else 0L
+                        if (clip != null && clip.frames > from) {
                             m.step = clip.rate.toDouble() / rate
-                            m.clip = clip; m.pos = -songDelay * m.step
+                            m.clip = clip.slice(from, clip.frames); m.pos = -songDelay * m.step
                             m.gain = c.gains.getOrElse(t) { 1f }; m.gainCur = m.gain
                             m.fade = 0f; m.fadeStep = 1f / (0.002f * rate); m.active = true
                         } else {
                             m.active = false; m.clip = null
                         }
                     }
+                    posOffset = start
                     playedFrames = -songDelay
                     playingScene = c.sceneId
         }
@@ -614,6 +754,12 @@ class Engine {
 
     private fun render(out: FloatArray, frames: Int, ch: Int, bufL: FloatArray, bufR: FloatArray) {
         java.util.Arrays.fill(out, 0f)
+        if (pausePending && playingScene != null && pauseAt < playedFrames + posOffset + frames) pauseNow(pauseAt, outRate)
+        pendingSeek?.let { ps ->
+            val song = playedFrames + posOffset
+            if (playingScene != ps.sceneId) { pendingSeek = null; seekTargetSec = -1.0 }
+            else if (seekAt < song + frames) seekNow(ps.target, (seekAt - song).coerceIn(0L, frames - 1L).toInt(), outRate)
+        }
         val m = mix
         var anyMain = false
         for (t in 0 until MAX_TRACKS) {

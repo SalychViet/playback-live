@@ -147,6 +147,15 @@ data class Clip(
     }
 }
 
+/** Локатор (как в Ableton): метка в песне. [sec] — секунды исходного аудио от флажка начала (без варпа). */
+data class Locator(val id: String = newId(), val name: String, val sec: Double) {
+    fun toJson() = JSONObject().put("id", id).put("name", name).put("sec", sec)
+
+    companion object {
+        fun fromJson(o: JSONObject) = Locator(o.optString("id", newId()), o.optString("name", "Локатор"), o.optDouble("sec", 0.0).coerceAtLeast(0.0))
+    }
+}
+
 /** Сцена = песня: строка в Live, кнопка в Stage. */
 data class Song(
     val id: String = newId(),
@@ -166,7 +175,14 @@ data class Song(
     val followTempo: Boolean = true,
     /** Варпинг: сдвиг тона в полутонах (без смены темпа). */
     val transpose: Int = 0,
+    /** Локаторы песни, по возрастанию времени. */
+    val locators: List<Locator> = emptyList(),
 ) {
+    /** Длина такта в секундах исходного аудио (не зависит от варпа). */
+    val barSecOrig: Double get() = 60.0 * 4.0 * sigNum / (sigDen * bpm.coerceAtLeast(1.0) * timeRatio)
+    /** Длина песни в секундах исходного аудио. */
+    val secondsOrig: Double get() = clips.values.maxOfOrNull { it.seconds } ?: 0.0
+
     /** Во сколько раз длиннее звучит аудио (исходный темп / темп сцены). */
     val timeRatio: Double get() = if (followTempo && origBpm > 0) origBpm / bpm.coerceAtLeast(1.0) else 1.0
     /** Нужен пересчёт аудио (темп отличается от исходного или есть сдвиг тона). */
@@ -183,6 +199,7 @@ data class Song(
         return JSONObject().put("id", id).put("title", title).put("artist", artist)
             .put("bpm", bpm).put("sigNum", sigNum).put("sigDen", sigDen).put("clips", c).put("syncTrim", syncTrim)
             .put("origBpm", origBpm).put("transpose", transpose).put("followTempo", followTempo)
+            .put("locators", JSONArray(locators.map { it.toJson() }))
     }
 
     companion object {
@@ -201,6 +218,8 @@ data class Song(
                 origBpm = o.optDouble("origBpm", 0.0).let { if (it < 20.0) 0.0 else it.coerceAtMost(999.0) },
                 transpose = o.optInt("transpose", 0).coerceIn(-12, 12),
                 followTempo = o.optBoolean("followTempo", true),
+                locators = o.optJSONArray("locators")?.let { a -> (0 until a.length()).map { Locator.fromJson(a.getJSONObject(it)) } }
+                    ?.sortedBy { it.sec } ?: emptyList(),
             )
         }
     }

@@ -39,6 +39,7 @@ enum class Tab(val title: String) { LIVE("LIVE"), STAGE("STAGE"), PLAYLIST("PLAY
 @Composable
 fun MainScreen(m: AppModel) {
     var tab by rememberSaveable { mutableStateOf(Tab.LIVE) }
+    m.debugTab?.let { i -> tab = Tab.entries[i.coerceIn(0, Tab.entries.size - 1)]; m.debugTab = null }
     Box(Modifier.fillMaxSize().background(C.Bg).safeDrawingPadding()) {
         Column(Modifier.fillMaxSize()) {
             TopBar(m, tab) { tab = it }
@@ -92,6 +93,7 @@ private fun TopBar(m: AppModel, tab: Tab, onTab: (Tab) -> Unit) {
                     }
                     playing != null && p.countingIn -> Label("ОТСЧЁТ  ▶ ${playing.title}", color = C.Accent, size = 14.sp, bold = true)
                     playing != null -> Label("▶ ${playing.title}", color = C.Play, size = 14.sp, bold = true)
+                    m.startPoint?.paused == true -> Label("Пауза · ${m.song(m.startPoint?.songId)?.title ?: ""}", color = C.Accent, size = 14.sp)
                     else -> Label("Остановлено", color = C.Dim, size = 14.sp)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {

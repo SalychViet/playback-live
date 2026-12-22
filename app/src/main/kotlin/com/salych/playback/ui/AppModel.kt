@@ -32,6 +32,7 @@ import com.salych.playback.data.CLIP_DB_MIN
 import com.salych.playback.data.CLIP_DB_MAX
 import com.salych.playback.data.Fader
 import com.salych.playback.data.Library
+import com.salych.playback.data.Locator
 import com.salych.playback.data.MAX_TRACKS
 import com.salych.playback.data.Output
 import com.salych.playback.data.Palette
@@ -53,7 +54,17 @@ data class PlayInfo(
     /** Доля метронома (с 0) или -1. */
     val beat: Int = -1,
     val countingIn: Boolean = false,
+    /** Пауза ждёт начала такта. */
+    val pausePending: Boolean = false,
+    /** Переход ждёт начала такта: куда (сек песни), иначе -1. */
+    val seekTarget: Double = -1.0,
 )
+
+/** Откуда продолжить песню (после паузы или выбора места на остановленной песне); [sec] — секунды исходного аудио. */
+data class StartPoint(val songId: String, val sec: Double, val paused: Boolean)
+/** Точек волны STAGE на секунду исходного аудио. */
+const val WAVE_RATE = 25
+
 data class ImportJob(val label: String, val progress: Float)
 
 class AppModel(app: Application) : AndroidViewModel(app) {
@@ -462,6 +473,13 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** Что сейчас загружено в играющую сцену: растяжение и тон. */
     private var playingKey = "1.0|0"
     private var playingRatio = 1.0
+
+    /** Во сколько раз растянуто звучащее аудио сцены (для перевода секунд исходника в секунды песни). */
+    fun ratioFor(s: Song): Double = when {
+        play.sceneId == s.id -> playingRatio
+        warpReady(s) -> s.timeRatio
+        else -> 1.0
+    }
     private fun warpKey(s: Song) = if (s.warped) "${s.timeRatio}|${s.transpose}" else "1.0|0"
 
     /** Играющая сцена переходит на актуальный темп/тон (когда пересчёт готов). */
@@ -578,8 +596,21 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- Воспроизведение ----------
 
-    fun launch(songId: String) {
+    /** Точная позиция для плавной прокрутки волны (не ждёт тикера). */
+    fun livePos(): Double = engine.positionSec
+
+    var startPoint by mutableStateOf<StartPoint?>(null); private set
+
+    /** Отладка: переключить вкладку (0 LIVE, 1 STAGE, 2 PLAYLIST, 3 ⚙). */
+    var debugTab by mutableStateOf<Int?>(null)
+
+    /** Запуск песни с начала (кнопки сцен). */
+    fun launch(songId: String) = launchAt(songId, 0.0)
+
+    /** Запуск песни с места [origSec] (секунды исходного аудио). */
+    fun launchAt(songId: String, origSec: Double) {
         val s = song(songId) ?: return
+        startPoint = null
         val arr = arrayOfNulls<ClipData>(MAX_TRACKS)
         lib.tracks.forEachIndexed { i, t ->
             s.clips[t.id]?.let { c -> arr[i] = clipFor(s, c) }
@@ -593,7 +624,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         val mt = lib.metro
         // Без ожидания такта: сцена стартует сразу.
         engine.launch(s.id, arr, false,
-            Tempo(bpm, s.sigNum, s.sigDen), mt.countInBars, clipGains(s))
+            Tempo(bpm, s.sigNum, s.sigDen), mt.countInBars, clipGains(s), origSec.coerceAtLeast(0.0) * playingRatio)
         PlaybackService.start(ctx)
         warm(nextAfter(s.id))
     }
@@ -664,7 +695,86 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- Пауза, переходы, локаторы (STAGE) ----------
+
+    /** Пауза на начале следующего такта; на паузе — продолжить с того же такта. */
+    fun pauseToggle(focusId: String?) {
+        val sc = play.sceneId
+        if (sc != null) { engine.pause(sc); return }
+        val sp = startPoint
+        if (sp != null && song(sp.songId) != null) launchAt(sp.songId, sp.sec)
+        else focusId?.let { launch(it) }
+    }
+
+    /** Перейти к месту [origSec] песни [songId]: если играет — на начале следующего такта, иначе — запомнить точку старта. */
+    fun jumpTo(songId: String, origSec: Double) {
+        val s = song(songId) ?: return
+        val t = origSec.coerceIn(0.0, (s.secondsOrig - 0.05).coerceAtLeast(0.0))
+        if (play.sceneId == songId) engine.seek(songId, t * playingRatio, quantized = true)
+        else startPoint = StartPoint(songId, t, startPoint?.let { it.paused && it.songId == songId } ?: false)
+    }
+
+    /** Отменить переход в ожидании (на играющей сцене). */
+    fun cancelJump() = engine.cancelSeek()
+
+    fun addLocator(songId: String, origSec: Double) = updateSong(songId) { s ->
+        val bar = s.barSecOrig
+        val t = (Math.round(origSec / bar) * bar).coerceIn(0.0, s.secondsOrig)
+        if (s.locators.any { Math.abs(it.sec - t) < bar * 0.25 }) s
+        else s.copy(locators = (s.locators + Locator(name = "Локатор ${s.locators.size + 1}", sec = t)).sortedBy { it.sec })
+    }
+
+    fun renameLocator(songId: String, id: String, name: String) = updateSong(songId) { s ->
+        s.copy(locators = s.locators.map { if (it.id == id) it.copy(name = name.ifBlank { it.name }) else it })
+    }
+
+    fun moveLocator(songId: String, id: String, origSec: Double) = updateSong(songId) { s ->
+        s.copy(locators = s.locators.map { if (it.id == id) it.copy(sec = origSec.coerceIn(0.0, s.secondsOrig)) else it }.sortedBy { it.sec })
+    }
+
+    fun deleteLocator(songId: String, id: String) = updateSong(songId) { s -> s.copy(locators = s.locators.filter { it.id != id }) }
+
+    /** Волна всей сцены для STAGE: максимум по клипам, [WAVE_RATE] точек на секунду исходного аудио. */
+    val sceneWaves = androidx.compose.runtime.mutableStateMapOf<String, FloatArray>()
+    private val sceneWaveKeys = mutableMapOf<String, String>()
+
+    fun requestSceneWave(s: Song) {
+        val key = s.clips.values.joinToString("|") { "${it.file}:${it.startSec}:${it.endSec}" }
+        if (sceneWaveKeys[s.id] == key) return
+        sceneWaveKeys[s.id] = key
+        val clips = s.clips.values.toList()
+        viewModelScope.launch(Dispatchers.Default) {
+            val n = (s.secondsOrig * WAVE_RATE).toInt().coerceAtLeast(1)
+            val out = FloatArray(n)
+            for (c in clips) {
+                val d = cache.get(c.file, c.channels, c.sampleRate)?.slice(c.startFrame, c.endFrame) ?: continue
+                val b = d.buf
+                val ch = d.channels
+                val per = d.rate.toDouble() / WAVE_RATE
+                for (k in 0 until n) {
+                    val a = (k * per).toLong()
+                    if (a >= d.frames) break
+                    val e = ((k + 1) * per).toLong().coerceAtMost(d.frames).coerceAtLeast(a + 1)
+                    val stride = ((e - a) / 48).coerceAtLeast(1)
+                    var mx = 0
+                    var f = a
+                    while (f < e) {
+                        val i = (f * ch).toInt()
+                        val v = Math.abs(b.get(i).toInt())
+                        if (v > mx) mx = v
+                        if (ch > 1) { val rr = Math.abs(b.get(i + 1).toInt()); if (rr > mx) mx = rr }
+                        f += stride
+                    }
+                    val v = mx / 32768f
+                    if (v > out[k]) out[k] = v
+                }
+            }
+            withContext(Dispatchers.Main) { if (sceneWaveKeys[s.id] == key) sceneWaves[s.id] = out }
+        }
+    }
+
     fun stop() {
+        startPoint = null
         engine.stop()
         if (settings.linkEnabled && settings.linkStartStop) LinkBridge.setPlaying(false)
     }
@@ -699,8 +809,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             val pend = engine.pendingScene
             val pos = engine.positionSec
             if (sc != play.sceneId || pend != play.pendingId || engine.metroBeat != play.beat ||
-                engine.countingIn != play.countingIn || (sc != null && kotlin.math.abs(pos - play.posSec) > 0.09)) {
-                play = PlayInfo(sc, pend, pos, engine.metroBeat, engine.countingIn)
+                engine.countingIn != play.countingIn || (sc != null && kotlin.math.abs(pos - play.posSec) > 0.09) ||
+                engine.pausePending != play.pausePending || engine.seekTargetSec != play.seekTarget) {
+                play = PlayInfo(sc, pend, pos, engine.metroBeat, engine.countingIn, engine.pausePending, engine.seekTargetSec)
+            }
+            // Встали на паузу на конце такта — запоминаем, откуда продолжить.
+            val ps = engine.pausedScene
+            if (ps != null && sc == null && startPoint == null && prevScene == ps) {
+                startPoint = StartPoint(ps, engine.pausedSec / playingRatio, paused = true)
             }
             if (sc != null) lastScene = sc
             if (++glitchTick % 12 == 0) pollGlitches()   // ~2 раза в секунду

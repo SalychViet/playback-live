@@ -60,6 +60,22 @@ class MainActivity : ComponentActivity() {
         }
         val play = intent.getIntExtra("debug_play", -1)
         if (play >= 0) { intent.removeExtra("debug_play"); model.lib.songs.getOrNull(play)?.let { model.launch(it.id) } }
+        val tabI = intent.getIntExtra("debug_tab", -1)
+        if (tabI >= 0) { intent.removeExtra("debug_tab"); model.debugTab = tabI }
+        val sw = intent.getFloatExtra("debug_scenew", -1f)
+        if (sw > 0) { intent.removeExtra("debug_scenew"); model.updateSettings { it.copy(sceneWidth = sw) } }
+        val loc = intent.getIntExtra("debug_addloc", -1)
+        if (loc >= 0) { intent.removeExtra("debug_addloc"); model.lib.songs.firstOrNull()?.let { model.addLocator(it.id, loc * it.barSecOrig) } }
+        if (intent.getBooleanExtra("debug_clearloc", false)) {
+            intent.removeExtra("debug_clearloc")
+            model.lib.songs.firstOrNull()?.let { s0 -> s0.locators.forEach { model.deleteLocator(s0.id, it.id) } }
+        }
+        if (intent.getBooleanExtra("debug_pause", false)) { intent.removeExtra("debug_pause"); model.pauseToggle(model.play.sceneId ?: model.lastScene) }
+        val seekBar = intent.getIntExtra("debug_seekbar", -1)
+        if (seekBar >= 0) {
+            intent.removeExtra("debug_seekbar")
+            (model.song(model.play.sceneId) ?: model.song(model.lastScene))?.let { model.jumpTo(it.id, seekBar * it.barSecOrig) }
+        }
         if (intent.getBooleanExtra("debug_stop", false)) { intent.removeExtra("debug_stop"); model.stop() }
         val bpm = intent.getFloatExtra("debug_bpm", -1f)
         if (bpm > 0) {

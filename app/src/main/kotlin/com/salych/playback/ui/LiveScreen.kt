@@ -34,6 +34,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -44,7 +47,7 @@ import com.salych.playback.data.MAX_TRACKS
 import com.salych.playback.data.Song
 import com.salych.playback.data.Track
 
-private val SCENE_W = 108.dp
+private val SCENE_W_MIN = 108.dp
 private val ROW_H = 54.dp
 private val HEADER_H = 40.dp
 
@@ -69,14 +72,21 @@ fun LiveScreen(m: AppModel) {
 
     val tracks = m.lib.tracks
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        // Колонку сцен можно растянуть влево (ручка в заголовке), чтобы видеть названия песен целиком.
+        var dragW by remember { mutableStateOf<Float?>(null) }
+        val maxScene = (maxWidth * 0.75f).coerceAtLeast(SCENE_W_MIN)
+        val SCENE_W = (dragW ?: m.settings.sceneWidth).dp.coerceIn(SCENE_W_MIN, maxScene)
+        val density = LocalDensity.current
         // Треки делят ширину экрана поровну; узкими (меньше 60 dp) не делаем — тогда прокрутка вбок.
         val plus = if (tracks.size < MAX_TRACKS) 40.dp else 0.dp
         val trackW: Dp = ((maxWidth - SCENE_W - plus) / tracks.size.coerceAtLeast(1)).coerceAtLeast(60.dp)
+        // Треки прокручиваются вбок (общая прокрутка во всех строках), колонка сцен закреплена справа.
         val hs = rememberScrollState()
-        Box(Modifier.fillMaxSize().horizontalScroll(hs)) {
-            Column(Modifier.fillMaxHeight()) {
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
                 // ---- заголовки треков ----
                 Row(Modifier.height(HEADER_H)) {
+                  Row(Modifier.weight(1f).fillMaxHeight().horizontalScroll(hs)) {
                     tracks.forEach { t ->
                         Box(
                             Modifier.width(trackW).fillMaxHeight().padding(1.dp).background(t.color.color())
@@ -90,23 +100,41 @@ fun LiveScreen(m: AppModel) {
                             contentAlignment = Alignment.Center,
                         ) { Text("+", color = C.Text, fontSize = 20.sp) }
                     }
-                    Box(
-                        Modifier.width(SCENE_W).fillMaxHeight().padding(1.dp).background(C.Panel2)
-                            .clickable { showMixer = !showMixer }.padding(horizontal = 8.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) { Label(if (showMixer) "Сцены · MIX ▾" else "Сцены · MIX ▸", color = C.Text, size = 12.sp, bold = true) }
+                  }
+                    Row(Modifier.width(SCENE_W).fillMaxHeight().padding(1.dp).background(C.Panel2)) {
+                        // ручка: тянуть влево — шире, вправо — уже
+                        Box(
+                            Modifier.width(22.dp).fillMaxHeight().background(C.Cell)
+                                .pointerInput(maxScene) {
+                                    detectHorizontalDragGestures(
+                                        onDragStart = { dragW = SCENE_W.value },
+                                        onDragEnd = { dragW?.let { w -> m.updateSettings { it.copy(sceneWidth = w) } }; dragW = null },
+                                        onDragCancel = { dragW = null },
+                                    ) { ch, dx ->
+                                        ch.consume()
+                                        val dDp = with(density) { dx.toDp().value }
+                                        dragW = ((dragW ?: SCENE_W.value) - dDp).coerceIn(SCENE_W_MIN.value, maxScene.value)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("⟷", color = C.Dim, fontSize = 12.sp) }
+                        Box(
+                            Modifier.weight(1f).fillMaxHeight().clickable { showMixer = !showMixer }.padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) { Label(if (showMixer) "Сцены · MIX ▾" else "Сцены · MIX ▸", color = C.Text, size = 12.sp, bold = true) }
+                    }
                 }
                 // ---- сцены ----
                 val extra = if (tracks.size < MAX_TRACKS) 40.dp else 0.dp
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                     m.lib.songs.forEachIndexed { idx, s ->
-                        SceneRow(m, idx, s, tracks, trackW, extra,
+                        SceneRow(m, idx, s, tracks, trackW, extra, SCENE_W, hs,
                             onEmpty = { tid -> pick(s.id, tid) },
                             onClip = { tid -> clipMenu = s.id to tid },
                             onEdit = { editScene = s.id })
                     }
                     Row(Modifier.height(ROW_H)) {
-                        Box(Modifier.width(trackW * tracks.size + extra))
+                        Box(Modifier.weight(1f))
                         Box(
                             Modifier.width(SCENE_W).fillMaxHeight().padding(2.dp).clip(RoundedCornerShape(4.dp))
                                 .background(C.Panel2).clickable { m.addSong() },
@@ -115,10 +143,10 @@ fun LiveScreen(m: AppModel) {
                     }
                     if (m.lib.songs.isEmpty()) {
                         Text("Нажмите «+ Сцена», затем пустую ячейку трека, чтобы выбрать аудиофайл",
-                            Modifier.width(trackW * tracks.size + extra + SCENE_W).padding(12.dp), color = C.Dim, fontSize = 13.sp)
+                            Modifier.fillMaxWidth().padding(12.dp), color = C.Dim, fontSize = 13.sp)
                     }
                 }
-                if (showMixer) Mixer(m, tracks, trackW, extra)
+                if (showMixer) Mixer(m, tracks, trackW, extra, SCENE_W, hs)
             }
         }
     }
@@ -160,13 +188,15 @@ fun LiveScreen(m: AppModel) {
 
 @Composable
 private fun SceneRow(
-    m: AppModel, idx: Int, s: Song, tracks: List<Track>, trackW: Dp, extra: Dp,
+    m: AppModel, idx: Int, s: Song, tracks: List<Track>, trackW: Dp, extra: Dp, SCENE_W: Dp,
+    hs: androidx.compose.foundation.ScrollState,
     onEmpty: (String) -> Unit, onClip: (String) -> Unit, onEdit: () -> Unit,
 ) {
     val playing = m.play.sceneId == s.id
     val pending = m.play.pendingId == s.id
     val progress = if (playing && s.seconds > 0) (m.play.posSec / s.seconds).toFloat().coerceIn(0f, 1f) else 0f
     Row(Modifier.height(ROW_H)) {
+      Row(Modifier.weight(1f).fillMaxHeight().horizontalScroll(hs)) {
         tracks.forEach { t ->
             val c = s.clips[t.id]
             val col = t.color.color()
@@ -196,6 +226,7 @@ private fun SceneRow(
             }
         }
         if (extra > 0.dp) Box(Modifier.width(extra))
+      }
         // ---- кнопка сцены ----
         Row(
             Modifier.width(SCENE_W).fillMaxHeight().padding(1.dp)
@@ -210,7 +241,7 @@ private fun SceneRow(
                 else Text("▶", color = if (playing) C.Play else C.Text, fontSize = 22.sp)
             }
             Column(Modifier.weight(1f).fillMaxHeight().clickable(onClick = onEdit).padding(end = 4.dp), verticalArrangement = Arrangement.Center) {
-                Label("${idx + 1}. ${s.title}", color = C.Text, size = 12.sp, bold = true)
+                Label("${idx + 1}. ${s.title}", color = C.Text, size = if (SCENE_W > 160.dp) 14.sp else 12.sp, bold = true)
                 val wp = m.warpProgress[s.id]
                 val warpTag = when {
                     wp != null -> " · ⏳${(wp * 100).toInt()}%"
@@ -225,10 +256,11 @@ private fun SceneRow(
 }
 
 @Composable
-private fun Mixer(m: AppModel, tracks: List<Track>, trackW: Dp, extra: Dp) {
+private fun Mixer(m: AppModel, tracks: List<Track>, trackW: Dp, extra: Dp, SCENE_W: Dp, hs: androidx.compose.foundation.ScrollState) {
     val meters = m.meters
     val outs = m.outChannels
     Row(Modifier.height(285.dp).background(C.Panel)) {
+      Row(Modifier.weight(1f).fillMaxHeight().horizontalScroll(hs)) {
         tracks.forEachIndexed { i, t ->
             val col = t.color.color()
             Column(
@@ -256,6 +288,7 @@ private fun Mixer(m: AppModel, tracks: List<Track>, trackW: Dp, extra: Dp) {
             }
         }
         if (extra > 0.dp) Box(Modifier.width(extra))
+      }
         MetroStrip(m, Modifier.width(SCENE_W).fillMaxHeight().background(C.Panel2))
     }
 }

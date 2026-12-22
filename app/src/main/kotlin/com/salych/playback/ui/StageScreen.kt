@@ -39,22 +39,25 @@ fun StageScreen(m: AppModel) {
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(C.Panel).padding(12.dp)
         ) {
-            if (cur != null) {
-                Text(cur.title, color = C.Play, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Label(listOf(cur.artist, "${fmtBpm(cur.bpm)} BPM").filter { it.isNotBlank() }.joinToString(" · "), size = 14.sp)
-                Vsp(8.dp)
-                val pr = if (cur.seconds > 0) (p.posSec / cur.seconds).toFloat().coerceIn(0f, 1f) else 0f
-                Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).background(C.Cell)) {
-                    Box(Modifier.fillMaxWidth(pr).height(8.dp).background(C.Play))
+            val shown = cur ?: m.song(m.startPoint?.songId) ?: m.song(focus)
+            if (shown != null) {
+                val sp = m.startPoint?.takeIf { it.songId == shown.id }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(shown.title, Modifier.weight(1f), color = if (cur != null) C.Play else C.Text, fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (cur == null) Label(if (sp?.paused == true) "ПАУЗА" else if (p.pendingId != null) "ЖДЁМ…" else "СТОП",
+                        color = if (sp?.paused == true) C.Accent else C.Dim, size = 13.sp, bold = true)
                 }
-                Vsp(4.dp)
-                Row(Modifier.fillMaxWidth()) {
-                    Text(fmtTime(p.posSec), color = C.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Row {
+                    Label(listOf(shown.artist, "${fmtBpm(shown.bpm)} BPM · ${shown.sig}").filter { it.isNotBlank() }.joinToString(" · "), size = 13.sp)
                     Box(Modifier.weight(1f))
-                    Text("−" + fmtTime((cur.seconds - p.posSec).coerceAtLeast(0.0)), color = C.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    val pos = if (cur != null) p.posSec else (sp?.sec ?: 0.0) * m.ratioFor(shown)
+                    Text(fmtTime(pos) + "  −" + fmtTime((shown.seconds - pos).coerceAtLeast(0.0)), color = C.Text, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 }
+                Vsp(6.dp)
+                StageTimeline(m, shown)
             } else {
-                Text(if (p.pendingId != null) "Ждём такт…" else "Тишина", color = C.Dim, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Text("Тишина", color = C.Dim, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                 Label(if (order.isEmpty()) "Нет песен: добавьте сцены в LIVE" else "Нажмите песню, чтобы запустить", size = 14.sp)
             }
             Vsp(8.dp)

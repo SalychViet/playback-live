@@ -22,11 +22,15 @@ data class Settings(
     val linkOffsetMs: Float = 0f,
     /** Каналы карты: 0 — индексные, 1 — Quad через микшер, 2 — Quad напрямую в DSP (offload), 3 — прямой USB (минуя Android). */
     val channelMode: Int = 0,
+    /** Ширина колонки сцен в LIVE, dp. */
+    val sceneWidth: Float = 108f,
+    /** Сколько тактов видно на волне в STAGE. */
+    val stageBars: Int = 8,
 ) {
     fun toJson() = JSONObject().put("deviceKey", deviceKey).put("bufferBlocks", bufferBlocks)
         .put("keepScreenOn", keepScreenOn).put("autoStop", autoStop).put("linkEnabled", linkEnabled).put("linkQuantize", linkQuantize)
         .put("linkSendTempo", linkSendTempo).put("linkStartStop", linkStartStop).put("linkOffsetMs", linkOffsetMs.toDouble())
-        .put("channelMode", channelMode)
+        .put("channelMode", channelMode).put("sceneWidth", sceneWidth.toDouble()).put("stageBars", stageBars)
 
     companion object {
         fun fromJson(o: JSONObject) = Settings(
@@ -40,6 +44,8 @@ data class Settings(
             linkStartStop = o.optBoolean("linkStartStop", true),
             linkOffsetMs = o.optDouble("linkOffsetMs", 0.0).toFloat(),
             channelMode = o.optInt("channelMode", 0).coerceIn(0, 3),
+            sceneWidth = o.optDouble("sceneWidth", 108.0).toFloat().coerceIn(108f, 600f),
+            stageBars = o.optInt("stageBars", 8).coerceIn(2, 64),
         )
     }
 }
