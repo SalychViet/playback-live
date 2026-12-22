@@ -217,7 +217,7 @@ fun SettingsScreen(m: AppModel) {
             m.updateSettings { st2 -> st2.copy(keepScreenOn = it) }
         }
         Vsp(24.dp)
-        Label("Playback Live 0.1", size = 11.sp, color = C.Faint)
+        Label((if (MAX_SONGS > 0) "Playback Live TRY " else "Playback Live ") + com.salych.playback.BuildConfig.VERSION_NAME.removeSuffix("-try") + " · GPL-3.0 · github.com/SalychViet/playback-live", size = 11.sp, color = C.Faint)
         Vsp(24.dp)
     }
 }

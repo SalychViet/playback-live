@@ -62,6 +62,10 @@ data class PlayInfo(
 
 /** Откуда продолжить песню (после паузы или выбора места на остановленной песне); [sec] — секунды исходного аудио. */
 data class StartPoint(val songId: String, val sec: Double, val paused: Boolean)
+/** Пробная версия: сколько песен можно (0 — без ограничения). */
+val MAX_SONGS = com.salych.playback.BuildConfig.MAX_SONGS
+const val TRIAL_MSG = "Playback Live TRY: до 5 песен. Полная версия без ограничений — в том же Telegram-боте, где вы скачали TRY."
+
 /** Точек волны STAGE на секунду исходного аудио. */
 const val WAVE_RATE = 25
 
@@ -311,7 +315,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- Сцены (песни) ----------
 
-    fun addSong(): String {
+    fun addSong(): String? {
+        if (trialFull) { message = TRIAL_MSG; return null }
         val s = Song(title = "Song ${lib.songs.size + 1}")
         changed(lib.copy(songs = lib.songs + s))
         return s.id
@@ -601,6 +606,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     var startPoint by mutableStateOf<StartPoint?>(null); private set
 
+    /** В пробной версии песен уже максимум. */
+    val trialFull: Boolean get() = MAX_SONGS > 0 && lib.songs.size >= MAX_SONGS
+
     /** Отладка: переключить вкладку (0 LIVE, 1 STAGE, 2 PLAYLIST, 3 ⚙). */
     var debugTab by mutableStateOf<Int?>(null)
     /** Отладка/запись уроков: "scene:N", "trim:N", "close", "scroll:PX". */
@@ -612,6 +620,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** Запуск песни с места [origSec] (секунды исходного аудио). */
     fun launchAt(songId: String, origSec: Double) {
         val s = song(songId) ?: return
+        if (MAX_SONGS > 0 && lib.songs.indexOfFirst { it.id == songId } >= MAX_SONGS) { message = TRIAL_MSG; return }
         startPoint = null
         val arr = arrayOfNulls<ClipData>(MAX_TRACKS)
         lib.tracks.forEachIndexed { i, t ->

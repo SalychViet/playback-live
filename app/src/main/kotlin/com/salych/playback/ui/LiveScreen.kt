@@ -148,7 +148,11 @@ fun LiveScreen(m: AppModel) {
                             Modifier.width(SCENE_W).fillMaxHeight().padding(2.dp).clip(RoundedCornerShape(4.dp))
                                 .background(C.Panel2).clickable { m.addSong() },
                             contentAlignment = Alignment.Center,
-                        ) { Label("+ Сцена", color = C.Text, size = 13.sp, bold = true) }
+                        ) { Label(if (MAX_SONGS > 0) "+ Сцена ${m.lib.songs.size}/$MAX_SONGS" else "+ Сцена", color = if (m.trialFull) C.Dim else C.Text, size = 13.sp, bold = true) }
+                    }
+                    if (MAX_SONGS > 0) {
+                        Text("Playback Live TRY: до $MAX_SONGS песен, все функции без ограничения по времени. Полная версия — в Telegram-боте, где вы скачали TRY.",
+                            Modifier.fillMaxWidth().padding(12.dp), color = C.Accent, fontSize = 12.sp)
                     }
                     if (m.lib.songs.isEmpty()) {
                         Text("Нажмите «+ Сцена», затем пустую ячейку трека, чтобы выбрать аудиофайл",
