@@ -37,7 +37,12 @@ import com.salych.playback.data.Output
 fun SettingsScreen(m: AppModel) {
     val st = m.status
     val s = m.settings
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp)) {
+    val sst = rememberScrollState()
+    androidx.compose.runtime.LaunchedEffect(m.debugUi) {
+        val c = m.debugUi ?: return@LaunchedEffect
+        if (c.startsWith("scroll:")) { sst.animateScrollTo(c.substringAfter(':').toIntOrNull() ?: 0, androidx.compose.animation.core.tween(1200)); m.debugUi = null }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(sst).padding(horizontal = 12.dp, vertical = 4.dp)) {
         // ---------- звуковая карта ----------
         SectionTitle("ЗВУКОВАЯ КАРТА")
         m.devices.forEach { d ->

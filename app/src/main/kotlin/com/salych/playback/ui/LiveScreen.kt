@@ -70,6 +70,15 @@ fun LiveScreen(m: AppModel) {
         picker.launch(arrayOf("audio/*"))
     }
 
+    androidx.compose.runtime.LaunchedEffect(m.debugUi) {
+        val c = m.debugUi ?: return@LaunchedEffect
+        val n = c.substringAfter(':').toIntOrNull() ?: 0
+        when {
+            c.startsWith("scene:") -> { trim = null; editScene = m.lib.songs.getOrNull(n)?.id; m.debugUi = null }
+            c.startsWith("trim:") -> { editScene = null; trim = m.lib.songs.getOrNull(n)?.id?.let { it to null }; m.debugUi = null }
+            c == "close" -> { editScene = null; trim = null; clipMenu = null; m.debugUi = null }
+        }
+    }
     val tracks = m.lib.tracks
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // Колонку сцен можно растянуть влево (ручка в заголовке), чтобы видеть названия песен целиком.

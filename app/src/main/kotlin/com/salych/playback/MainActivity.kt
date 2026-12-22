@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
         }
         val play = intent.getIntExtra("debug_play", -1)
         if (play >= 0) { intent.removeExtra("debug_play"); model.lib.songs.getOrNull(play)?.let { model.launch(it.id) } }
+        intent.getStringExtra("debug_ui")?.let { intent.removeExtra("debug_ui"); model.debugUi = it }
         val tabI = intent.getIntExtra("debug_tab", -1)
         if (tabI >= 0) { intent.removeExtra("debug_tab"); model.debugTab = tabI }
         val sw = intent.getFloatExtra("debug_scenew", -1f)

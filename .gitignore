@@ -9,3 +9,6 @@ app/build/
 app/.cxx/
 .externalNativeBuild/
 *.apk
+
+# видеоуроки (большие файлы)
+lessons/

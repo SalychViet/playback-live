@@ -48,6 +48,9 @@ import com.salych.playback.data.Song
 @Composable
 fun PlaylistScreen(m: AppModel) {
     var search by rememberSaveable { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(m.debugUi) {
+        when (m.debugUi) { "search" -> { search = true; m.debugUi = null }; "list" -> { search = false; m.debugUi = null } }
+    }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().height(40.dp).background(C.Panel)) {
             listOf(false to "PLAYLIST", true to "SEARCH").forEach { (v, t) ->

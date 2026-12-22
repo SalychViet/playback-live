@@ -603,6 +603,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** Отладка: переключить вкладку (0 LIVE, 1 STAGE, 2 PLAYLIST, 3 ⚙). */
     var debugTab by mutableStateOf<Int?>(null)
+    /** Отладка/запись уроков: "scene:N", "trim:N", "close", "scroll:PX". */
+    var debugUi by mutableStateOf<String?>(null)
 
     /** Запуск песни с начала (кнопки сцен). */
     fun launch(songId: String) = launchAt(songId, 0.0)
